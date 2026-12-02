@@ -16,16 +16,28 @@ T = TypeVar("T", bound="AuthSessionPollResponse")
 class AuthSessionPollResponse:
     """
     Attributes:
-        token (str):
+        token (Union[None, Unset, str]):
+        encrypted_token (Union[None, Unset, str]):
         repositories (Union[None, Unset, list[str]]):
     """
 
-    token: str
+    token: Union[None, Unset, str] = UNSET
+    encrypted_token: Union[None, Unset, str] = UNSET
     repositories: Union[None, Unset, list[str]] = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        token = self.token
+        token: Union[None, Unset, str]
+        if isinstance(self.token, Unset):
+            token = UNSET
+        else:
+            token = self.token
+
+        encrypted_token: Union[None, Unset, str]
+        if isinstance(self.encrypted_token, Unset):
+            encrypted_token = UNSET
+        else:
+            encrypted_token = self.encrypted_token
 
         repositories: Union[None, Unset, list[str]]
         if isinstance(self.repositories, Unset):
@@ -38,11 +50,11 @@ class AuthSessionPollResponse:
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
-        field_dict.update(
-            {
-                "token": token,
-            }
-        )
+        field_dict.update({})
+        if token is not UNSET:
+            field_dict["token"] = token
+        if encrypted_token is not UNSET:
+            field_dict["encrypted_token"] = encrypted_token
         if repositories is not UNSET:
             field_dict["repositories"] = repositories
 
@@ -51,7 +63,16 @@ class AuthSessionPollResponse:
     @classmethod
     def from_dict(cls: type[T], src_dict: dict[str, Any]) -> T:
         d = src_dict.copy()
-        token = d.pop("token")
+
+        def _parse_str_field(data: object) -> Union[None, Unset, str]:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(Union[None, Unset, str], data)
+
+        token = _parse_str_field(d.pop("token", UNSET))
+        encrypted_token = _parse_str_field(d.pop("encrypted_token", UNSET))
 
         def _parse_repositories(data: object) -> Union[None, Unset, list[str]]:
             if data is None:
@@ -72,6 +93,7 @@ class AuthSessionPollResponse:
 
         auth_session_poll_response = cls(
             token=token,
+            encrypted_token=encrypted_token,
             repositories=repositories,
         )
 
