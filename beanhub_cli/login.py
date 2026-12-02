@@ -5,6 +5,9 @@ import time
 import webbrowser
 
 import httpx
+from nacl.encoding import URLSafeBase64Encoder
+from nacl.public import PrivateKey
+from nacl.public import SealedBox
 
 from .api_helpers import handle_api_exception
 from .cli import cli
@@ -25,13 +28,40 @@ from .internal_api.models import AuthSessionPollResponse
 from .internal_api.models import AuthSessionRequest
 from .internal_api.models import GenericError
 from .internal_api.types import Response
+from .internal_api.types import Unset
 
 logger = logging.getLogger(__name__)
 
 
+def _extract_polled_token(
+    payload: AuthSessionPollResponse,
+    private_key: PrivateKey,
+) -> str | None:
+    if (
+        payload.encrypted_token is not None
+        and not isinstance(payload.encrypted_token, Unset)
+    ):
+        sealed_box = SealedBox(private_key)
+        return sealed_box.decrypt(
+            payload.encrypted_token.encode("ascii"),
+            encoder=URLSafeBase64Encoder,
+        ).decode("utf-8")
+    if payload.token is not None and not isinstance(payload.token, Unset):
+        return payload.token
+    return None
+
+
 def run_login(client: Client):
+    private_key = PrivateKey.generate()
+    public_key = private_key.public_key.encode(
+        encoder=URLSafeBase64Encoder
+    ).decode("ascii")
     auth_session = create_auth_session.sync(
-        body=AuthSessionRequest(hostname=platform.node()), client=client
+        body=AuthSessionRequest(
+            hostname=platform.node(),
+            public_key=public_key,
+        ),
+        client=client,
     )
     logger.info(
         "Auth Code: %s",
@@ -58,9 +88,13 @@ def run_login(client: Client):
         )
         if resp.status_code == 200:
             payload: AuthSessionPollResponse = resp.parsed
+            token = _extract_polled_token(payload, private_key)
+            if token is None:
+                logger.error("Auth session response did not include an access token")
+                return
             save_config(
                 Config(
-                    access_token=AccessToken(token=payload.token),
+                    access_token=AccessToken(token=token),
                 )
             )
             logger.info("Session access granted, saved config to %s", get_config_path())
