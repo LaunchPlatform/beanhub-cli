@@ -13,8 +13,10 @@ from pytest_httpx import HTTPXMock
 from pytest_mock import MockFixture
 
 from beanhub_cli.config import Config
+from beanhub_cli.config import get_config_path
 from beanhub_cli.config import load_config
 from beanhub_cli.config import save_config
+from beanhub_cli.credentials import saved_token
 from beanhub_cli.main import cli
 
 
@@ -79,7 +81,9 @@ def test_login(
     result = cli_runner.invoke(cli, ["login"])
     assert result.exit_code == 0
     config = load_config()
-    assert config.access_token.token == mock_token
+    assert config.access_token is None
+    assert mock_token not in get_config_path().read_text()
+    assert saved_token(config, "https://api.beanhub.io") == mock_token
     assert config.repo is None
 
 
@@ -95,7 +99,9 @@ def test_login_falls_back_to_plaintext_token_for_legacy_server(
     result = cli_runner.invoke(cli, ["login"])
     assert result.exit_code == 0
     config = load_config()
-    assert config.access_token.token == mock_token
+    assert config.access_token is None
+    assert mock_token not in get_config_path().read_text()
+    assert saved_token(config, "https://api.beanhub.io") == mock_token
     assert config.repo == mock_config.repo
 
 
@@ -283,3 +289,41 @@ def test_logout_when_not_logged_in(
     assert result.exit_code == 0
     assert "Not logged in" in result.stderr
     assert load_config() is None
+
+
+def test_file_login(cli_runner, login_session, keychain):
+    poll, _, _ = login_session
+    poll({"token": "headless-token"})
+    result = cli_runner.invoke(cli, ["login", "--token-storage", "file"])
+    assert result.exit_code == 0
+    assert "plaintext" in result.output
+    assert saved_token(load_config(), "https://api.beanhub.io") == "headless-token"
+    assert "headless-token" in get_config_path().read_text()
+    assert not keychain.entries
+
+
+def test_keychain_logout(cli_runner, login_session, httpx_mock, keychain):
+    poll, _, _ = login_session
+    poll({"token": "saved-token"})
+    assert cli_runner.invoke(cli, ["login"]).exit_code == 0
+    _mock_revoke(httpx_mock, "saved-token", 500)
+    assert cli_runner.invoke(cli, ["logout"]).exit_code != 0
+    assert keychain.entries
+    _mock_revoke(httpx_mock, "saved-token", 204)
+    assert cli_runner.invoke(cli, ["logout"]).exit_code == 0
+    assert not keychain.entries
+    assert load_config() is None
+
+
+def test_logout_detects_failed_deletion(
+    cli_runner, login_session, keychain, httpx_mock, mocker
+):
+    poll, _, _ = login_session
+    poll({"token": "saved-token"})
+    assert cli_runner.invoke(cli, ["login"]).exit_code == 0
+    _mock_revoke(httpx_mock, "saved-token", 204)
+    mocker.patch.object(keychain, "delete_password", return_value=None)
+    result = cli_runner.invoke(cli, ["logout"])
+    assert result.exit_code != 0
+    assert "Could not verify" in result.output
+    assert load_config().keyring is not None

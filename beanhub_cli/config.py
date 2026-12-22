@@ -1,5 +1,10 @@
 import pathlib
+import tempfile
+from contextlib import contextmanager
+from typing import Literal
 
+import click
+from filelock import FileLock
 from pydantic import BaseModel
 
 
@@ -7,12 +12,19 @@ class AccessToken(BaseModel):
     token: str
 
 
-class Repository(BaseModel):
+class Repository(BaseModel, extra="allow"):
     default: str | None = None
 
 
-class Config(BaseModel):
+class KeyringReference(BaseModel):
+    id: str
+    backend: str
+
+
+class Config(BaseModel, extra="allow"):
     access_token: AccessToken | None = None
+    keyring: KeyringReference | None = None
+    token_storage: Literal["file"] | None = None
     repo: Repository | None = None
 
 
@@ -28,9 +40,41 @@ def load_config(file_path: pathlib.Path | None = None) -> Config | None:
     if not file_path.exists():
         return
 
-    with file_path.open("rb") as fo:
-        obj = tomli.load(fo)
-        return Config.model_validate(obj)
+    try:
+        with file_path.open("rb") as fo:
+            config = Config.model_validate(tomli.load(fo))
+        if config.keyring and (config.access_token or config.token_storage):
+            raise ValueError("Conflicting credentials")
+        return config
+    except (ValueError, OSError):
+        raise click.ClickException(
+            "Cannot read BeanHub config. Check config.toml and its permissions."
+        ) from None
+
+
+def check_config_path():
+    path = get_config_path()
+    if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+        raise click.ClickException(
+            "Use a regular, unlinked config.toml before changing credentials."
+        )
+
+
+@contextmanager
+def credential_update(expected: Config):
+    """Serialize writes and reject stale state after browser or network waits."""
+    path = get_config_path()
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with FileLock(str(path) + ".lock", timeout=5):
+            check_config_path()
+            if (load_config() or Config()) != expected:
+                raise click.ClickException("BeanHub config changed. Retry the command.")
+            yield
+    except OSError:
+        raise click.ClickException(
+            "Cannot update config.toml. Check permissions and retry."
+        ) from None
 
 
 def save_config(config: Config, file_path: pathlib.Path | None = None):
@@ -40,10 +84,12 @@ def save_config(config: Config, file_path: pathlib.Path | None = None):
         file_path = get_config_path()
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
-    file_path.write_text("")
-    file_path.chmod(0o600)
-    # TODO: for now we save the config as plaintext. We should consider to use OS keychain service in the future
-    #       for better security
-    with file_path.open("wb") as fo:
-        obj = config.model_dump(mode="json", exclude_none=True)
-        tomli_w.dump(obj, fo)
+    # Replace only after serialization succeeds. NamedTemporaryFile starts private.
+    temp = tempfile.NamedTemporaryFile(dir=file_path.parent, delete=False)
+    temp_path = pathlib.Path(temp.name)
+    try:
+        with temp:
+            tomli_w.dump(config.model_dump(exclude_none=True), temp)
+        temp_path.replace(file_path)
+    finally:
+        temp_path.unlink(missing_ok=True)

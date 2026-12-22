@@ -1,9 +1,13 @@
 import dataclasses
 import logging
+import os
 import sys
 import typing
 
+from .config import Config
 from .config import load_config
+from .credentials import saved_token
+from .credentials import validate_token
 from .git_repo import resolve_repo_from_git
 from .http_client import make_auth_client
 from .internal_api.api.repo import list_repo
@@ -52,17 +56,20 @@ def _resolve_single_active_repo(active_repos: list[Repository]) -> tuple[str, st
 
 # TODO: maybe extract this part to a shared env for connect command?
 def ensure_auth_config(api_base_url: str, repo: str | None) -> AuthConfig:
-    config = load_config()
-    if config is None or config.access_token is None:
+    config = load_config() or Config()
+    token = os.getenv("BEANHUB_ACCESS_TOKEN")
+    if token is None:
+        token = saved_token(config, api_base_url)
+    else:
+        token = validate_token(token, "Check BEANHUB_ACCESS_TOKEN.")
+    if not token:
         logger.error(
             'You need to login into your BeanHub account with "bh login" command first'
         )
         sys.exit(-1)
     if repo is None and (config.repo is None or config.repo.default is None):
         git_repo = resolve_repo_from_git()
-        with make_auth_client(
-            base_url=api_base_url, token=config.access_token.token
-        ) as client:
+        with make_auth_client(base_url=api_base_url, token=token) as client:
             client.raise_on_unexpected_status = True
             resp = list_repo.sync(client=client)
             active_repos = list(filter(lambda repo: repo.active, resp.repositories))
@@ -75,7 +82,7 @@ def ensure_auth_config(api_base_url: str, repo: str | None) -> AuthConfig:
                         git_repo,
                     )
                     return AuthConfig(
-                        token=config.access_token.token,
+                        token=token,
                         username=username,
                         repo=repo_name,
                     )
@@ -95,7 +102,7 @@ def ensure_auth_config(api_base_url: str, repo: str | None) -> AuthConfig:
             repo if repo is not None else config.repo.default
         )
     return AuthConfig(
-        token=config.access_token.token,
+        token=token,
         username=username,
         repo=repo_name,
     )

@@ -19,9 +19,34 @@ If your local environment doesn't allow BeanHub-CLI to open the page in the brow
 Once the page is present, please compare the authentication code shown by the command line tool and the one shown on the website to ensure they are identical before granting access.
 You can change the scope of access grant for your login session when creating it or change it later on the [BeanHub Access Token management page](https://app.beanhub.io/access-tokens/).
 
-After logging in successfully, BeanHub-CLI writes a configuration file at `<your home folder>/.beanhub/config.toml`.
-The file stores the access token and, when you set one, your default repository.
-The access token is plaintext in that file.
-We may integrate the keychain service provided by your operating system for better security in the future.
+## Where credentials are stored
 
-If you are already logged in, `bh login` stops. Run [`bh logout`](./logout.md) to revoke that token and remove it from this computer, then log in again.
+By default, `bh login` saves the access token in macOS Keychain, Windows Credential Manager, or a supported Linux Secret Service or KWallet backend.
+On Linux, start an unlocked desktop keyring in your session. KWallet also needs Python D-Bus bindings.
+The CLI stores a keychain reference and settings such as your default repository in `~/.beanhub/config.toml`.
+Keep this file. The reference is tied to the API URL used during login.
+
+On the first authenticated command after upgrading, the CLI moves an existing plaintext token into the keychain.
+It checks that the saved token can be read back before replacing the config file.
+If the keychain is unavailable or verification fails, the command stops and the original file stays in place.
+Old backups may still contain the token. To rotate it, run [`bh logout`](./logout.md) and log in again.
+
+## CI and headless systems
+
+For CI, set `BEANHUB_ACCESS_TOKEN` through the CI system's secret manager.
+It takes precedence over saved credentials. The CLI does not save that value or migrate credentials while it is set.
+Unset it before running `bh login` or `bh logout`.
+
+If you need persistent credentials without a keychain, you can opt in to plaintext storage.
+
+```bash
+bh login --token-storage file
+```
+
+This choice persists for that login. Anyone who can read the file can use the token.
+To keep using a legacy plaintext token without migrating it, set `BEANHUB_TOKEN_STORAGE=file` for each command.
+This environment variable also sets the default for new logins. The CLI never copies a keychain token back into the file.
+
+If you are already logged in, run [`bh logout`](./logout.md) before changing storage or logging in again.
+
+Use a regular config file for credential changes. The CLI refuses to replace a symlink or a file with multiple hard links because doing so could leave a plaintext copy behind.

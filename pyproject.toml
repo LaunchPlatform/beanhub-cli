@@ -33,6 +33,8 @@ dependencies = [
     "beancount-data>=3.0.2",
     "beancount-exporter>=3.0.0",
     "orjson>=3.11.0",
+    "keyring>=25.6,<26",
+    "filelock>=3.20,<4",
 ]
 
 [project.urls]
