@@ -45,3 +45,27 @@ def mock_config(
         config.repo = Repository(default=f"{config_username}/{config_repo_name}")
     save_config(config)
     return config
+
+
+class MemoryKeyring:
+    def __init__(self):
+        self.entries = {}
+
+    def get_password(self, service, username):
+        return self.entries.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.entries[service, username] = password
+
+    def delete_password(self, service, username):
+        del self.entries[service, username]
+
+
+@pytest.fixture(autouse=True)
+def keychain(monkeypatch):
+    monkeypatch.delenv("BEANHUB_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("BEANHUB_TOKEN_STORAGE", raising=False)
+    backend = MemoryKeyring()
+    monkeypatch.setattr("beanhub_cli.credentials.native_keyring", lambda: backend)
+    monkeypatch.setattr("beanhub_cli.login.native_keyring", lambda: backend)
+    return backend

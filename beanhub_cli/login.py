@@ -1,4 +1,5 @@
 import logging
+import os
 import platform
 import sys
 import time
@@ -12,11 +13,12 @@ from nacl.public import PrivateKey
 from nacl.public import SealedBox
 
 from .cli import cli
-from .config import AccessToken
 from .config import Config
-from .config import get_config_path
 from .config import load_config
-from .config import save_config
+from .credentials import forget_token
+from .credentials import native_keyring
+from .credentials import saved_token
+from .credentials import store_token
 from .environment import Environment
 from .environment import pass_env
 from .http_client import make_auth_client
@@ -68,7 +70,7 @@ def _extract_polled_token(
     return token
 
 
-def run_login(client: Client, config: Config):
+def run_login(client: Client, config: Config, api_url: str, storage: str):
     private_key = PrivateKey.generate()
     public_key = private_key.public_key.encode(encoder=URLSafeBase64Encoder).decode(
         "ascii"
@@ -111,43 +113,56 @@ def run_login(client: Client, config: Config):
                 f"Failed to fetch access token (HTTP {resp.status_code}). Run bh login again."
             )
         token = _extract_polled_token(resp.parsed, private_key)
-        config.access_token = AccessToken(token=token)
-        save_config(config)
-        logger.info("Session access granted, saved config to %s", get_config_path())
+        try:
+            store_token(config, api_url, token, storage)
+        except (click.ClickException, OSError):
+            raise click.ClickException(
+                "Could not save your login. Revoke the newly granted token at https://app.beanhub.io/access-tokens/ and retry."
+            ) from None
+        logger.info("Session access granted, saved token using %s", storage)
         break
     logger.info("done")
 
 
 @cli.command(name="login", help="Login your BeanHub account")
+@click.option(
+    "--token-storage",
+    type=click.Choice(["keyring", "file"]),
+    default="keyring",
+    envvar="BEANHUB_TOKEN_STORAGE",
+    show_default=True,
+    help="Use the OS keychain or explicitly save plaintext in config.toml.",
+)
 @pass_env
-def main(env: Environment):
-    config_path = get_config_path()
-    config = load_config()
-    if config is not None and config.access_token is not None:
+def main(env: Environment, token_storage: str):
+    _check_environment()
+    config = load_config() or Config()
+    if config.keyring_id is not None or config.access_token is not None:
         logger.error(
-            'Already logged in. Run "bh logout" to remove the saved access token at %s first',
-            config_path,
+            'Already logged in. Run "bh logout" to remove the saved access token first'
         )
         sys.exit(-1)
+    if token_storage == "keyring":
+        native_keyring()
+    else:
+        logger.warning("Saving the access token in plaintext in config.toml.")
 
     logger.info("Creating auth session ...")
     with make_client(base_url=env.api_base_url) as client:
         # Keep auth response bodies and URLs containing session secrets out of errors.
         try:
-            run_login(client=client, config=config or Config())
+            run_login(client, config, env.api_base_url, token_storage)
         except httpx.RequestError:
             raise click.ClickException(
                 "Could not reach BeanHub. Run bh login again."
             ) from None
 
 
-def _forget_local_token(config: Config):
-    config_path = get_config_path()
-    config.access_token = None
-    if config.model_dump(exclude_none=True):
-        save_config(config)
-    elif config_path.exists():
-        config_path.unlink()
+def _check_environment():
+    if "BEANHUB_ACCESS_TOKEN" in os.environ:
+        raise click.ClickException(
+            "Unset BEANHUB_ACCESS_TOKEN before changing saved credentials."
+        )
 
 
 def _revoke_access_token(base_url: str, token: str) -> httpx.Response:
@@ -158,14 +173,15 @@ def _revoke_access_token(base_url: str, token: str) -> httpx.Response:
 @cli.command(name="logout", help="Log out of your BeanHub account")
 @pass_env
 def logout(env: Environment):
-    config_path = get_config_path()
-    config = load_config()
-    if config is None or config.access_token is None:
+    _check_environment()
+    config = load_config() or Config()
+    token = saved_token(config, env.api_base_url, migrate=False)
+    if token is None:
         logger.info("Not logged in")
         return
 
     try:
-        resp = _revoke_access_token(env.api_base_url, config.access_token.token)
+        resp = _revoke_access_token(env.api_base_url, token)
     except httpx.RequestError:
         logger.error(
             "Could not reach BeanHub to revoke the access token, so you are still logged in. Try again."
@@ -173,21 +189,19 @@ def logout(env: Environment):
         sys.exit(-1)
 
     if resp.status_code == 204:
-        _forget_local_token(config)
+        forget_token(config, env.api_base_url)
         logger.info(
-            "Logged out. Revoked the access token and removed it from %s",
-            config_path,
+            "Logged out. Revoked the access token and removed it from this computer.",
         )
         return
     if resp.status_code == 401:
-        _forget_local_token(config)
+        forget_token(config, env.api_base_url)
         logger.info(
-            "Logged out. The access token was already invalid. Removed it from %s",
-            config_path,
+            "Logged out. The access token was already invalid. Removed it from this computer.",
         )
         return
     if resp.status_code == 404:
-        _forget_local_token(config)
+        forget_token(config, env.api_base_url)
         logger.warning(
             "Logged out on this computer. Delete this token at %s so it stops working.",
             "https://app.beanhub.io/access-tokens/",

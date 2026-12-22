@@ -1,13 +1,14 @@
 # BeanHub Logout
 
-`bh logout` revokes the access token [`bh login`](./login.md) saved for this computer, then removes it from the local config.
+`bh logout` revokes the access token [`bh login`](./login.md) saved for this computer, then removes the saved credential from this computer.
 
 ```bash
 bh logout
 ```
 
-The token lives in `<your home folder>/.beanhub/config.toml`.
-Logout deletes that token from the file.
+Logout deletes the OS keychain entry and its reference in `~/.beanhub/config.toml`.
+For plaintext logins, logout removes the token directly from the file without migrating it.
+If you set `BEANHUB_ACCESS_TOKEN`, unset it first. Logout never revokes a token supplied through the environment.
 If the file only held the token, logout deletes the file.
 Other settings in the file, such as a default repository, stay in place.
 

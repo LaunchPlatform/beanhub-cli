@@ -1,4 +1,6 @@
 import pathlib
+import tempfile
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -13,6 +15,8 @@ class Repository(BaseModel):
 
 class Config(BaseModel):
     access_token: AccessToken | None = None
+    keyring_id: str | None = None
+    token_storage: Literal["file"] | None = None
     repo: Repository | None = None
 
 
@@ -40,10 +44,12 @@ def save_config(config: Config, file_path: pathlib.Path | None = None):
         file_path = get_config_path()
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
-    file_path.write_text("")
-    file_path.chmod(0o600)
-    # TODO: for now we save the config as plaintext. We should consider to use OS keychain service in the future
-    #       for better security
-    with file_path.open("wb") as fo:
-        obj = config.model_dump(mode="json", exclude_none=True)
-        tomli_w.dump(obj, fo)
+    # Replace only after serialization succeeds. NamedTemporaryFile starts private.
+    with tempfile.NamedTemporaryFile(dir=file_path.parent, delete=False) as fo:
+        temp_path = pathlib.Path(fo.name)
+        try:
+            tomli_w.dump(config.model_dump(mode="json", exclude_none=True), fo)
+            fo.close()
+            temp_path.replace(file_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
