@@ -4,12 +4,13 @@ import sys
 import time
 import webbrowser
 
+import click
 import httpx
 from nacl.encoding import URLSafeBase64Encoder
+from nacl.exceptions import CryptoError
 from nacl.public import PrivateKey
 from nacl.public import SealedBox
 
-from .api_helpers import handle_api_exception
 from .cli import cli
 from .config import AccessToken
 from .config import Config
@@ -23,11 +24,9 @@ from .http_client import make_client
 from .internal_api.api.auth import create_auth_session
 from .internal_api.api.auth import poll_auth_session
 from .internal_api.client import Client
-from .internal_api.models import AuthSessionNotReadyResponse
 from .internal_api.models import AuthSessionPollResponse
 from .internal_api.models import AuthSessionRequest
-from .internal_api.models import GenericError
-from .internal_api.types import Response
+from .internal_api.models import AuthSessionResponse
 from .internal_api.types import Unset
 
 logger = logging.getLogger(__name__)
@@ -36,26 +35,44 @@ logger = logging.getLogger(__name__)
 def _extract_polled_token(
     payload: AuthSessionPollResponse,
     private_key: PrivateKey,
-) -> str | None:
+) -> str:
+    encrypted = payload.encrypted_token
+    if encrypted is None or isinstance(encrypted, Unset):
+        # Older servers only return a plaintext token.
+        token = payload.token
+    else:
+        if not isinstance(encrypted, str):
+            raise click.ClickException("Invalid encrypted token. Run bh login again.")
+        try:
+            token = (
+                SealedBox(private_key)
+                .decrypt(encrypted.encode("ascii"), encoder=URLSafeBase64Encoder)
+                .decode("utf-8")
+            )
+        except (CryptoError, ValueError):
+            raise click.ClickException(
+                "Could not decrypt the access token. Run bh login again."
+            ) from None
+
+    # The token must be usable as an HTTP header value.
     if (
-        payload.encrypted_token is not None
-        and not isinstance(payload.encrypted_token, Unset)
+        not isinstance(token, str)
+        or not token
+        or not token.isascii()
+        or not token.isprintable()
+        or " " in token
     ):
-        sealed_box = SealedBox(private_key)
-        return sealed_box.decrypt(
-            payload.encrypted_token.encode("ascii"),
-            encoder=URLSafeBase64Encoder,
-        ).decode("utf-8")
-    if payload.token is not None and not isinstance(payload.token, Unset):
-        return payload.token
-    return None
+        raise click.ClickException(
+            "Missing or invalid access token. Run bh login again."
+        )
+    return token
 
 
-def run_login(client: Client):
+def run_login(client: Client, config: Config):
     private_key = PrivateKey.generate()
-    public_key = private_key.public_key.encode(
-        encoder=URLSafeBase64Encoder
-    ).decode("ascii")
+    public_key = private_key.public_key.encode(encoder=URLSafeBase64Encoder).decode(
+        "ascii"
+    )
     auth_session = create_auth_session.sync(
         body=AuthSessionRequest(
             hostname=platform.node(),
@@ -63,6 +80,8 @@ def run_login(client: Client):
         ),
         client=client,
     )
+    if not isinstance(auth_session, AuthSessionResponse):
+        raise click.ClickException("Could not create an auth session.")
     logger.info(
         "Auth Code: %s",
         auth_session.code,
@@ -79,40 +98,28 @@ def run_login(client: Client):
     while True:
         time.sleep(5)
         # TODO: provide a websocket for updates in the future
-        resp: Response[
-            AuthSessionNotReadyResponse | AuthSessionPollResponse | GenericError
-        ] = poll_auth_session.sync_detailed(
+        resp = poll_auth_session.sync_detailed(
             secret_token=auth_session.secret_token,
             auth_session_id=auth_session.id,
             client=client,
         )
-        if resp.status_code == 200:
-            payload: AuthSessionPollResponse = resp.parsed
-            token = _extract_polled_token(payload, private_key)
-            if token is None:
-                logger.error("Auth session response did not include an access token")
-                return
-            save_config(
-                Config(
-                    access_token=AccessToken(token=token),
-                )
-            )
-            logger.info("Session access granted, saved config to %s", get_config_path())
-            break
-        elif resp.status_code == 202:
+        if resp.status_code == 202:
             logger.debug("Session access not granted yet, try again later")
-        else:
-            logger.error(
-                "Failed to fetch token, encountered unexpected status code %s",
-                resp.status_code,
+            continue
+        if not isinstance(resp.parsed, AuthSessionPollResponse):
+            raise click.ClickException(
+                f"Failed to fetch access token (HTTP {resp.status_code}). Run bh login again."
             )
-            return
+        token = _extract_polled_token(resp.parsed, private_key)
+        config.access_token = AccessToken(token=token)
+        save_config(config)
+        logger.info("Session access granted, saved config to %s", get_config_path())
+        break
     logger.info("done")
 
 
 @cli.command(name="login", help="Login your BeanHub account")
 @pass_env
-@handle_api_exception(logger)
 def main(env: Environment):
     config_path = get_config_path()
     config = load_config()
@@ -125,8 +132,13 @@ def main(env: Environment):
 
     logger.info("Creating auth session ...")
     with make_client(base_url=env.api_base_url) as client:
-        client.raise_on_unexpected_status = True
-        run_login(client=client)
+        # Keep auth response bodies and URLs containing session secrets out of errors.
+        try:
+            run_login(client=client, config=config or Config())
+        except httpx.RequestError:
+            raise click.ClickException(
+                "Could not reach BeanHub. Run bh login again."
+            ) from None
 
 
 def _forget_local_token(config: Config):
