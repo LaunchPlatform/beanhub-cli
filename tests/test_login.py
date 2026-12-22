@@ -6,25 +6,27 @@ import uuid
 import httpx
 import pytest
 from click.testing import CliRunner
+from nacl.encoding import URLSafeBase64Encoder
+from nacl.public import PrivateKey
+from nacl.public import SealedBox
 from pytest_httpx import HTTPXMock
 from pytest_mock import MockFixture
 
 from beanhub_cli.config import Config
 from beanhub_cli.config import load_config
+from beanhub_cli.config import save_config
 from beanhub_cli.main import cli
 
 
-@pytest.mark.parametrize("open_browser_success", [True, False])
-def test_login(
-    mock_home: pathlib.Path,
-    cli_runner: CliRunner,
-    httpx_mock: HTTPXMock,
-    mocker: MockFixture,
-    open_browser_success: bool,
-):
+@pytest.fixture
+def login_session(mock_home: pathlib.Path, httpx_mock: HTTPXMock, mocker: MockFixture):
+    mocker.patch("beanhub_cli.login.time.sleep")
     open_browser = mocker.patch("webbrowser.open")
-    open_browser.return_value = open_browser_success
-    mock_token = secrets.token_urlsafe(8)
+    private_key = PrivateKey.generate()
+    mocker.patch("beanhub_cli.login.PrivateKey.generate", return_value=private_key)
+    public_key_b64 = private_key.public_key.encode(encoder=URLSafeBase64Encoder).decode(
+        "ascii"
+    )
     secret_token = secrets.token_urlsafe(8)
     session_id = uuid.uuid4()
     auth_url = (
@@ -40,42 +42,121 @@ def test_login(
             auth_url=auth_url,
             secret_token=secret_token,
         ),
-        match_json=dict(
-            hostname=platform.node(),
-        ),
+        match_json=dict(hostname=platform.node(), public_key=public_key_b64),
     )
-    httpx_mock.add_response(
-        url=httpx.URL(
-            f"https://api.beanhub.io/v1/auth/sessions/{session_id}/poll",
-            params=dict(secret_token=secret_token),
-        ),
-        method="GET",
-        status_code=202,
-        json=dict(
-            code="try_again",
-            message="Try again later",
-        ),
-    )
-    httpx_mock.add_response(
-        url=httpx.URL(
-            f"https://api.beanhub.io/v1/auth/sessions/{session_id}/poll",
-            params=dict(secret_token=secret_token),
-        ),
-        method="GET",
-        status_code=200,
-        json=dict(
-            token=mock_token,
-        ),
+    poll_url = httpx.URL(
+        f"https://api.beanhub.io/v1/auth/sessions/{session_id}/poll",
+        params=dict(secret_token=secret_token),
     )
 
-    cli_runner.mix_stderr = False
-    result = cli_runner.invoke(cli, ["login"])
-    assert result.exit_code == 0
+    def poll(payload, status_code=200):
+        httpx_mock.add_response(
+            url=poll_url, method="GET", status_code=status_code, json=payload
+        )
+
+    yield poll, SealedBox(private_key.public_key), open_browser
     open_browser.assert_called_once_with(auth_url, new=2)
 
+
+@pytest.mark.parametrize("open_browser_success", [True, False])
+@pytest.mark.parametrize("include_plaintext", [True, False])
+def test_login(
+    cli_runner: CliRunner,
+    login_session,
+    open_browser_success: bool,
+    include_plaintext: bool,
+):
+    poll, box, open_browser = login_session
+    open_browser.return_value = open_browser_success
+    mock_token = secrets.token_urlsafe(8)
+    encrypted = box.encrypt(mock_token.encode(), encoder=URLSafeBase64Encoder).decode()
+    poll(dict(code="try_again", message="Try again later"), 202)
+    payload = dict(encrypted_token=encrypted)
+    if include_plaintext:
+        payload["token"] = "ignored-plaintext"
+    poll(payload)
+
+    result = cli_runner.invoke(cli, ["login"])
+    assert result.exit_code == 0
     config = load_config()
     assert config.access_token.token == mock_token
     assert config.repo is None
+
+
+def test_login_falls_back_to_plaintext_token_for_legacy_server(
+    cli_runner: CliRunner, login_session, mock_config: Config
+):
+    mock_config.access_token = None
+    save_config(mock_config)
+    poll, _, _ = login_session
+    mock_token = secrets.token_urlsafe(8)
+    poll(dict(token=mock_token))
+
+    result = cli_runner.invoke(cli, ["login"])
+    assert result.exit_code == 0
+    config = load_config()
+    assert config.access_token.token == mock_token
+    assert config.repo == mock_config.repo
+
+
+@pytest.mark.parametrize(
+    "status, payload",
+    [
+        (500, {"detail": "ignored-plaintext"}),
+        (404, {"detail": "Not Found"}),
+        (422, {"detail": []}),
+        (200, {}),
+        (200, {"token": None, "encrypted_token": None}),
+        (200, {"token": " "}),
+        (200, {"token": 42}),
+        (200, {"token": "bad\nheader"}),
+        (200, {"encrypted_token": 42, "token": "ignored-plaintext"}),
+        (200, {"encrypted_token": "invalid", "token": "ignored-plaintext"}),
+        (200, {"encrypted_token": "AAAA", "token": "ignored-plaintext"}),
+    ],
+)
+def test_login_rejects_invalid_response(
+    cli_runner: CliRunner, login_session, status, payload
+):
+    poll, _, _ = login_session
+    poll(payload, status)
+    result = cli_runner.invoke(cli, ["login"])
+    assert result.exit_code == 1
+    assert "Run bh login again" in result.output
+    assert "ignored-plaintext" not in result.output
+    assert load_config() is None
+
+
+@pytest.mark.parametrize("raw", [b"", b"\xff"])
+def test_login_rejects_invalid_decrypted_token(
+    cli_runner: CliRunner, login_session, raw
+):
+    poll, box, _ = login_session
+    encrypted = box.encrypt(raw, encoder=URLSafeBase64Encoder).decode()
+    poll(dict(encrypted_token=encrypted, token="ignored-plaintext"))
+    result = cli_runner.invoke(cli, ["login"])
+    assert result.exit_code == 1
+    assert "Run bh login again" in result.output
+    assert load_config() is None
+
+
+def test_login_rejected_session(
+    cli_runner: CliRunner, httpx_mock: HTTPXMock, mock_home
+):
+    httpx_mock.add_response(method="POST", status_code=422, json={"detail": []})
+    result = cli_runner.invoke(cli, ["login"])
+    assert result.exit_code == 1
+    assert "Could not create an auth session" in result.output
+    assert load_config() is None
+
+
+def test_login_network_error(cli_runner: CliRunner, httpx_mock: HTTPXMock, mock_home):
+    httpx_mock.add_exception(httpx.ConnectError("sensitive request URL"))
+    result = cli_runner.invoke(cli, ["login"])
+    assert result.exit_code == 1
+    assert "Could not reach BeanHub" in result.output
+    assert "sensitive request URL" not in result.output
+    assert load_config() is None
 
 
 def test_already_login(
