@@ -66,6 +66,10 @@ def keychain(monkeypatch):
     monkeypatch.delenv("BEANHUB_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("BEANHUB_TOKEN_STORAGE", raising=False)
     backend = MemoryKeyring()
-    monkeypatch.setattr("beanhub_cli.credentials.native_keyring", lambda: backend)
-    monkeypatch.setattr("beanhub_cli.login.native_keyring", lambda: backend)
+    monkeypatch.setattr(
+        "beanhub_cli.credentials.native_keyring", lambda required=None: backend
+    )
+    monkeypatch.setattr(
+        "beanhub_cli.login.native_keyring", lambda required=None: backend
+    )
     return backend

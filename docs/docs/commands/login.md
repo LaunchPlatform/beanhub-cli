@@ -48,3 +48,5 @@ To keep using a legacy plaintext token without migrating it, set `BEANHUB_TOKEN_
 This environment variable also sets the default for new logins. The CLI never copies a keychain token back into the file.
 
 If you are already logged in, run [`bh logout`](./logout.md) before changing storage or logging in again.
+
+Use a regular config file for credential changes. The CLI refuses to replace a symlink or a file with multiple hard links because doing so could leave a plaintext copy behind.

@@ -7,6 +7,7 @@ import typing
 from .config import Config
 from .config import load_config
 from .credentials import saved_token
+from .credentials import validate_token
 from .git_repo import resolve_repo_from_git
 from .http_client import make_auth_client
 from .internal_api.api.repo import list_repo
@@ -59,6 +60,8 @@ def ensure_auth_config(api_base_url: str, repo: str | None) -> AuthConfig:
     token = os.getenv("BEANHUB_ACCESS_TOKEN")
     if token is None:
         token = saved_token(config, api_base_url)
+    else:
+        token = validate_token(token, "Check BEANHUB_ACCESS_TOKEN.")
     if not token:
         logger.error(
             'You need to login into your BeanHub account with "bh login" command first'

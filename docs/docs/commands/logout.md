@@ -17,3 +17,15 @@ Running logout when you are not logged in prints `Not logged in` and leaves the 
 Logout calls BeanHub and deletes only this token. Other access tokens on the account stay.
 If the token is already invalid, logout still removes it from this computer.
 If BeanHub cannot be reached, or the revoke call fails, logout leaves you logged in so you can try again.
+
+## Recover a lost keychain entry
+
+If you restored a config without its keychain entry, first check that the original keychain is unlocked and `BEANHUB_API_URL` has the same value you used at login.
+If the credential is permanently lost, revoke it on the [access tokens page](https://app.beanhub.io/access-tokens/), then run:
+
+```bash
+bh logout --forget-keyring-reference
+```
+
+This removes only the stale reference from the config. It cannot revoke a token or delete a remaining keychain entry.
+Remove any leftover BeanHub CLI entry from the OS keychain and run `bh login` again.

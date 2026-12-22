@@ -13,12 +13,15 @@ from nacl.public import PrivateKey
 from nacl.public import SealedBox
 
 from .cli import cli
+from .config import check_config_path
 from .config import Config
 from .config import load_config
+from .credentials import clear_reference
 from .credentials import forget_token
 from .credentials import native_keyring
 from .credentials import saved_token
 from .credentials import store_token
+from .credentials import validate_token
 from .environment import Environment
 from .environment import pass_env
 from .http_client import make_auth_client
@@ -56,18 +59,7 @@ def _extract_polled_token(
                 "Could not decrypt the access token. Run bh login again."
             ) from None
 
-    # The token must be usable as an HTTP header value.
-    if (
-        not isinstance(token, str)
-        or not token
-        or not token.isascii()
-        or not token.isprintable()
-        or " " in token
-    ):
-        raise click.ClickException(
-            "Missing or invalid access token. Run bh login again."
-        )
-    return token
+    return validate_token(token, "Run bh login again.")
 
 
 def run_login(client: Client, config: Config, api_url: str, storage: str):
@@ -136,8 +128,9 @@ def run_login(client: Client, config: Config, api_url: str, storage: str):
 @pass_env
 def main(env: Environment, token_storage: str):
     _check_environment()
+    check_config_path()
     config = load_config() or Config()
-    if config.keyring_id is not None or config.access_token is not None:
+    if config.keyring is not None or config.access_token is not None:
         logger.error(
             'Already logged in. Run "bh logout" to remove the saved access token first'
         )
@@ -171,10 +164,25 @@ def _revoke_access_token(base_url: str, token: str) -> httpx.Response:
 
 
 @cli.command(name="logout", help="Log out of your BeanHub account")
+@click.option(
+    "--forget-keyring-reference",
+    is_flag=True,
+    help="Only clear a stale keychain reference. Does not revoke the token or delete a keychain entry.",
+)
 @pass_env
-def logout(env: Environment):
+def logout(env: Environment, forget_keyring_reference: bool):
     _check_environment()
+    check_config_path()
     config = load_config() or Config()
+    if forget_keyring_reference:
+        if config.keyring is None:
+            raise click.ClickException("No keychain reference to clear.")
+        clear_reference(config)
+        click.echo(
+            "Only the reference was removed. Revoke the token at https://app.beanhub.io/access-tokens/ and remove any remaining OS keychain entry.",
+            err=True,
+        )
+        return
     token = saved_token(config, env.api_base_url, migrate=False)
     if token is None:
         logger.info("Not logged in")

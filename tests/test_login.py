@@ -313,3 +313,17 @@ def test_keychain_logout(cli_runner, login_session, httpx_mock, keychain):
     assert cli_runner.invoke(cli, ["logout"]).exit_code == 0
     assert not keychain.entries
     assert load_config() is None
+
+
+def test_logout_detects_failed_deletion(
+    cli_runner, login_session, keychain, httpx_mock, mocker
+):
+    poll, _, _ = login_session
+    poll({"token": "saved-token"})
+    assert cli_runner.invoke(cli, ["login"]).exit_code == 0
+    _mock_revoke(httpx_mock, "saved-token", 204)
+    mocker.patch.object(keychain, "delete_password", return_value=None)
+    result = cli_runner.invoke(cli, ["logout"])
+    assert result.exit_code != 0
+    assert "Could not verify" in result.output
+    assert load_config().keyring is not None
